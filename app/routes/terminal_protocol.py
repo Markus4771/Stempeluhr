@@ -147,3 +147,44 @@ def terminal_capabilities(terminal_id: int, db: Session = Depends(get_db)):
             for row in rows
         ],
     }
+
+
+@router.post("/rfid-booking")
+async def terminal_rfid_booking(request: Request, db: Session = Depends(get_db)):
+    """Authenticated terminal RFID booking. Disabled until explicitly enabled on server."""
+    from fastapi import HTTPException
+    from app.models import Employee
+    from app.services.rfid_media import resolve_employee_by_rfid
+    from app.services.booking_state import determine_auto_entry_type
+    from app.routes.common import create_time_entry, is_fixed_admin_employee
+    import os
+
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Ungültiges JSON")
+    code = _terminal_code(data)
+    terminal = db.query(Terminal).filter(Terminal.terminal_code == code, Terminal.active.is_(True)).first()
+    supplied_key = str(data.get("api_key") or "")
+    if not terminal or not terminal.api_key or not supplied_key or not secrets.compare_digest(terminal.api_key, supplied_key):
+        raise HTTPException(status_code=403, detail="Terminal nicht autorisiert")
+    uid = str(data.get("uid") or "").strip()
+    if not uid or len(uid) > 128:
+        raise HTTPException(status_code=400, detail="Ungültige UID")
+    # PC/SC terminal mode sends hex only. Never accept card type assertions as FIDO2 proof.
+    if not all(c in "0123456789ABCDEFabcdef" for c in uid) or len(uid) % 2:
+        raise HTTPException(status_code=400, detail="PC/SC UID muss hexadezimal sein")
+    employee, medium = resolve_employee_by_rfid(db, uid)
+    if not employee or not medium or is_fixed_admin_employee(employee):
+        db.rollback()
+        return {"status": "unknown", "booked": False, "message": "Kein aktives RFID-Medium zugeordnet"}
+    entry_type = determine_auto_entry_type(db, employee.id)
+    enabled = os.getenv("STEMPELUHR_PCSC_BOOKING_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    if not enabled:
+        db.rollback()
+        return {"status": "preview", "booked": False, "employee_number": employee.employee_number, "employee_name": f"{employee.first_name} {employee.last_name}", "next_entry_type": entry_type}
+    entry, previous = create_time_entry(db, employee, entry_type, method="rfid", terminal=code)
+    if entry is None:
+        db.rollback()
+        return {"status": "rejected", "booked": False, "message": "Doppelbuchung oder unzulässiger Zustandswechsel"}
+    return {"status": "booked", "booked": True, "employee_number": employee.employee_number, "employee_name": f"{employee.first_name} {employee.last_name}", "entry_type": entry.entry_type, "entry_id": entry.id}
