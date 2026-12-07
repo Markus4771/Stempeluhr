@@ -311,6 +311,7 @@ def report_pcsc_card(state: dict, uid: str) -> None:
 def main() -> int:
     print(f"Stempeluhr Terminal Agent {AGENT_VERSION}: Server={SERVER}, Terminal={HOSTNAME}, State={STATE_FILE}", flush=True); state: dict = load_state()
     last_card: str | None = None
+    await_removal = False
     while True:
         try:
             if not state or not state.get("api_key"):
@@ -319,10 +320,14 @@ def main() -> int:
             if command:
                 handle(str(command))
                 last_card = None
+                await_removal = True
             elif RFID_READER_MODE == "pcsc" and PCSC_MONITOR_ENABLED:
                 observation = observe_pcsc_card()
                 if observation is None:
                     last_card = None
+                    await_removal = False
+                elif await_removal:
+                    pass  # Anlernen beendet: erst nach Entfernen der Karte wieder beobachten
                 elif observation[0] == "security_key":
                     if last_card != "security_key":
                         print("YubiKey erkannt: Keine UID-Buchung (FIDO2 erforderlich)", flush=True)
