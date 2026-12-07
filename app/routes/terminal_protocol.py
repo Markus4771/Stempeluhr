@@ -155,7 +155,7 @@ async def terminal_rfid_booking(request: Request, db: Session = Depends(get_db))
     from fastapi import HTTPException
     from app.models import Employee
     from app.services.rfid_media import resolve_employee_by_rfid
-    from app.services.booking_state import determine_auto_entry_type
+    from app.services.booking_state import determine_auto_entry_type, latest_entry
     from app.routes.common import create_time_entry, is_fixed_admin_employee
     import os
 
@@ -183,6 +183,10 @@ async def terminal_rfid_booking(request: Request, db: Session = Depends(get_db))
     if not enabled:
         db.rollback()
         return {"status": "preview", "booked": False, "employee_number": employee.employee_number, "employee_name": f"{employee.first_name} {employee.last_name}", "next_entry_type": entry_type}
+    previous_entry = latest_entry(db, employee.id)
+    if previous_entry and (datetime.now() - previous_entry.timestamp).total_seconds() < 60:
+        db.rollback()
+        return {"status": "cooldown", "booked": False, "message": "RFID-Schutzfrist von 60 Sekunden aktiv"}
     entry, previous = create_time_entry(db, employee, entry_type, method="rfid", terminal=code)
     if entry is None:
         db.rollback()
