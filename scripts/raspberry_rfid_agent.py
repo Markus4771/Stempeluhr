@@ -19,12 +19,13 @@ SERVER = os.getenv("STEMPELUHR_SERVER", "http://127.0.0.1:8000").rstrip("/")
 HOSTNAME = os.getenv("TERMINAL_CODE", os.getenv("RASPBERRY_HOSTNAME", socket.gethostname())).strip()
 TERMINAL_NAME = os.getenv("TERMINAL_NAME", HOSTNAME).strip()
 DEVICE = os.getenv("RFID_INPUT_DEVICE", "").strip()
-AGENT_VERSION = "2.3.0"
+AGENT_VERSION = "2.4.0"
 RFID_READER_MODE = os.getenv("RFID_READER_MODE", "wedge").strip().lower()
 PCSC_READER_NAME = os.getenv("PCSC_READER_NAME", "Feitian").strip()
 PROTOCOL_VERSION = "1.0"
 HEARTBEAT_SECONDS = int(os.getenv("HEARTBEAT_SECONDS", "5"))
 SCAN_TIMEOUT = int(os.getenv("RFID_SCAN_TIMEOUT", "35"))
+PCSC_MONITOR_ENABLED = os.getenv("PCSC_MONITOR_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 DISPLAY_ENABLED = os.getenv("RFID_DISPLAY_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
 DISPLAY_USER = os.getenv("RFID_DISPLAY_USER", "pi").strip() or "pi"
 DISPLAY = os.getenv("RFID_DISPLAY", ":0").strip() or ":0"
@@ -271,14 +272,64 @@ def handle(command: str) -> None:
     finally: close_display(process)
 
 
+
+
+def observe_pcsc_card() -> tuple[str, str] | None:
+    """Single nonblocking card observation; no booking and no UID for known YubiKeys."""
+    from smartcard.System import readers
+    from smartcard.Exceptions import CardConnectionException, NoCardException
+    matches = [r for r in readers() if PCSC_READER_NAME.lower() in str(r).lower()]
+    if len(matches) != 1:
+        return None
+    conn = matches[0].createConnection()
+    try:
+        conn.connect()
+        atr = bytes(conn.getATR())
+        if b"YubiKey" in atr:
+            return ("security_key", "")
+        data, sw1, sw2 = conn.transmit([0xFF, 0xCA, 0x00, 0x00, 0x00])
+        if (sw1, sw2) == (0x90, 0x00) and data:
+            return ("rfid", bytes(data).hex().upper())
+    except (CardConnectionException, NoCardException):
+        return None
+    finally:
+        try: conn.disconnect()
+        except Exception: pass
+    return None
+
+
+def report_pcsc_card(state: dict, uid: str) -> None:
+    """Server checks the terminal key and owns all employee and booking decisions."""
+    payload = {"terminal_code": HOSTNAME, "api_key": state.get("api_key", ""), "uid": uid}
+    response = requests.post(f"{SERVER}/api/v2/terminals/rfid-booking", json=payload, timeout=10)
+    response.raise_for_status()
+    result = response.json()
+    print(f"PCSC Karte: {result.get('status')}; Mitarbeiter={result.get('employee_number', '-')}; "
+          f"Buchung={result.get('entry_type', result.get('next_entry_type', '-'))}; "
+          f"gespeichert={result.get('booked', False)}", flush=True)
+
 def main() -> int:
-    print(f"Stempeluhr Terminal Agent {AGENT_VERSION}: Server={SERVER}, Terminal={HOSTNAME}, State={STATE_FILE}"); state: dict = load_state()
+    print(f"Stempeluhr Terminal Agent {AGENT_VERSION}: Server={SERVER}, Terminal={HOSTNAME}, State={STATE_FILE}", flush=True); state: dict = load_state()
+    last_card: str | None = None
     while True:
         try:
             if not state or not state.get("api_key"):
                 state = register_v2(); print(f"Terminal registriert: ID={state.get('terminal_id')}, Protokoll={state.get('protocol_version')}")
             state = heartbeat_v2(state); command = heartbeat_legacy()
-            if command: handle(str(command))
+            if command:
+                handle(str(command))
+                last_card = None
+            elif RFID_READER_MODE == "pcsc" and PCSC_MONITOR_ENABLED:
+                observation = observe_pcsc_card()
+                if observation is None:
+                    last_card = None
+                elif observation[0] == "security_key":
+                    if last_card != "security_key":
+                        print("YubiKey erkannt: Keine UID-Buchung (FIDO2 erforderlich)", flush=True)
+                    last_card = "security_key"
+                elif observation[1] != last_card:
+                    last_card = observation[1]
+                    report_pcsc_card(state, last_card)
         except KeyboardInterrupt: return 0
         except Exception as exc:
             print(f"Agent-Fehler: {exc}", file=sys.stderr); state = load_state()
