@@ -8,6 +8,7 @@ REPO_HOME="${STEMPELUHR_REPO_HOME:-$(getent passwd "$REPO_USER" 2>/dev/null | cu
 REPO_HOME="${REPO_HOME:-/home/$REPO_USER}"
 REPO_DIR="${STEMPELUHR_REPO_DIR:-$REPO_HOME/Stempeluhr}"
 SERVICE_NAME="${STEMPELUHR_SERVICE_NAME:-stempeluhr}"
+REPO_BRANCH="${STEMPELUHR_BRANCH:-main}"
 PACKAGE_NAME="stempeluhr"
 CONFIG_DIR="${STEMPELUHR_CONFIG_DIR:-/etc/stempeluhr}"
 ENV_FILE="$CONFIG_DIR/stempeluhr.env"
@@ -43,7 +44,9 @@ install_system_packages() {
         ca-certificates curl git rsync openssl util-linux \
         python3 python3-venv python3-pip python3-dev \
         dpkg-dev build-essential libpq-dev \
-        postgresql postgresql-client postgresql-contrib
+        postgresql postgresql-client postgresql-contrib \
+        pcscd libccid pcsc-tools python3-pyscard
+    systemctl enable --now pcscd.socket 2>/dev/null || systemctl enable --now pcscd
     systemctl enable --now postgresql
 }
 
@@ -68,15 +71,15 @@ clone_or_update_repository() {
         if [[ -n "$(run_as_repo_user git -C "$REPO_DIR" status --porcelain)" ]]; then
             fatal "Das Git-Arbeitsverzeichnis enthält lokale Änderungen. Bitte zuerst sichern oder committen: $REPO_DIR"
         fi
-        run_as_repo_user git -C "$REPO_DIR" fetch origin main
-        run_as_repo_user git -C "$REPO_DIR" checkout main
-        run_as_repo_user git -C "$REPO_DIR" pull --ff-only origin main
+        run_as_repo_user git -C "$REPO_DIR" fetch origin "$REPO_BRANCH"
+        run_as_repo_user git -C "$REPO_DIR" checkout "$REPO_BRANCH"
+        run_as_repo_user git -C "$REPO_DIR" pull --ff-only origin "$REPO_BRANCH"
     elif [[ -e "$REPO_DIR" ]]; then
         fatal "$REPO_DIR existiert, ist aber kein Git-Repository."
     else
         log "Repository wird nach $REPO_DIR geklont"
         install -d -o "$REPO_USER" -g "$(id -gn "$REPO_USER")" "$(dirname "$REPO_DIR")"
-        run_as_repo_user git clone --branch main "$REPO_URL" "$REPO_DIR"
+        run_as_repo_user git clone --branch "$REPO_BRANCH" "$REPO_URL" "$REPO_DIR"
     fi
 }
 
@@ -267,6 +270,8 @@ doctor() {
     check "Konfiguration vorhanden" test -s "$ENV_FILE"
     check "Paket installiert" dpkg-query -W "$PACKAGE_NAME"
     check "PostgreSQL aktiv" systemctl is-active --quiet postgresql
+    check "PC/SC verfügbar" command_exists pcsc_scan
+    check "PC/SC-Dienst aktiv" bash -c 'systemctl is-active --quiet pcscd.socket || systemctl is-active --quiet pcscd'
     check "Stempeluhr aktiviert" systemctl is-enabled --quiet "$SERVICE_NAME"
     check "Stempeluhr aktiv" systemctl is-active --quiet "$SERVICE_NAME"
 
@@ -312,6 +317,7 @@ Verwendung (als root oder mit sudo):
   $0 uninstall --purge    Backup erstellen und Paket, Konfiguration und Daten löschen
 
 Repository: $REPO_DIR
+Git-Branch: $REPO_BRANCH (STEMPELUHR_BRANCH zum Überschreiben)
 Backups:    $BACKUP_DIR
 EOF
 }
