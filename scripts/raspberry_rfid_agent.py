@@ -19,7 +19,9 @@ SERVER = os.getenv("STEMPELUHR_SERVER", "http://127.0.0.1:8000").rstrip("/")
 HOSTNAME = os.getenv("TERMINAL_CODE", os.getenv("RASPBERRY_HOSTNAME", socket.gethostname())).strip()
 TERMINAL_NAME = os.getenv("TERMINAL_NAME", HOSTNAME).strip()
 DEVICE = os.getenv("RFID_INPUT_DEVICE", "").strip()
-AGENT_VERSION = "2.2.1"
+AGENT_VERSION = "2.3.0"
+RFID_READER_MODE = os.getenv("RFID_READER_MODE", "wedge").strip().lower()
+PCSC_READER_NAME = os.getenv("PCSC_READER_NAME", "Feitian").strip()
 PROTOCOL_VERSION = "1.0"
 HEARTBEAT_SECONDS = int(os.getenv("HEARTBEAT_SECONDS", "5"))
 SCAN_TIMEOUT = int(os.getenv("RFID_SCAN_TIMEOUT", "35"))
@@ -63,7 +65,15 @@ def detect_capabilities() -> list:
     browser = chromium_binary()
     if DISPLAY_ENABLED and browser:
         capabilities.append({"name": "display", "details": {"browser": Path(browser).name}})
-    if DEVICE and Path(DEVICE).exists():
+    if RFID_READER_MODE == "pcsc":
+        try:
+            from smartcard.System import readers
+            matching = [str(r) for r in readers() if PCSC_READER_NAME.lower() in str(r).lower()]
+            if matching:
+                capabilities.append({"name": "rfid", "details": {"reader": matching[0], "mode": "pcsc"}})
+        except Exception:
+            pass
+    if RFID_READER_MODE == "wedge" and DEVICE and Path(DEVICE).exists():
         capabilities.extend([
             {"name": "rfid", "details": {"input_device": DEVICE, "mode": "keyboard-wedge"}},
             {"name": "nfc", "details": {"input_device": DEVICE, "mode": "keyboard-wedge", "limited": True}},
@@ -158,7 +168,41 @@ def close_display(process: subprocess.Popen | None) -> None:
         except Exception: pass
 
 
+def read_pcsc_uid(timeout: int) -> str:
+    """PC/SC enrollment only. YubiKey ATR is not an RFID identity."""
+    from smartcard.System import readers
+    from smartcard.Exceptions import CardConnectionException, NoCardException
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        matches = [r for r in readers() if PCSC_READER_NAME.lower() in str(r).lower()]
+        if len(matches) > 1:
+            raise RuntimeError("Mehrere PC/SC-Leser gefunden: PCSC_READER_NAME präzisieren")
+        for reader in matches:
+            conn = reader.createConnection()
+            try:
+                conn.connect()
+                atr = bytes(conn.getATR())
+                if b"YubiKey" in atr:
+                    raise RuntimeError("Yubico-Sicherheitsschlüssel: RFID-Einlernen verweigert; FIDO2 erforderlich")
+                data, sw1, sw2 = conn.transmit([0xFF, 0xCA, 0x00, 0x00, 0x00])
+                if (sw1, sw2) == (0x90, 0x00) and data:
+                    return bytes(data).hex().upper()
+            except (CardConnectionException, NoCardException):
+                pass
+            finally:
+                try:
+                    conn.disconnect()
+                except Exception:
+                    pass
+        time.sleep(0.25)
+    raise TimeoutError("Keine RFID-Karte am Cryptnox/Feitian erkannt")
+
+
 def read_uid(timeout: int) -> str:
+    if RFID_READER_MODE == "pcsc":
+        return read_pcsc_uid(timeout)
+    if RFID_READER_MODE != "wedge":
+        raise RuntimeError("RFID_READER_MODE muss pcsc oder wedge sein")
     if not DEVICE: raise RuntimeError("RFID_INPUT_DEVICE ist nicht konfiguriert")
     try: from evdev import InputDevice, categorize, ecodes
     except ImportError as exc: raise RuntimeError("python3-evdev fehlt; bitte Terminal-Paket neu installieren") from exc
@@ -208,7 +252,7 @@ def handle(command: str) -> None:
         waiting_display = open_display(plugin_key, employee_id)
         try:
             uid = read_uid(SCAN_TIMEOUT)
-            send_result(command, {**base_result, "status": "complete", "uid": uid, "reader": DEVICE})
+            send_result(command, {**base_result, "status": "complete", "uid": uid, "reader": PCSC_READER_NAME if RFID_READER_MODE == "pcsc" else DEVICE})
             close_display(waiting_display)
             success_display = open_display(plugin_key, employee_id, uid)
             print(f"{plugin_key.upper()}-Anlernen erfolgreich beendet: Mitarbeiter={employee_id}, UID={uid}")
