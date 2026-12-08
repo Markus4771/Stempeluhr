@@ -8,6 +8,13 @@
 </head>
 <body class="kiosk">
     <h1>Stempeluhr</h1>
+    <div id="rfidFeedback" role="status" aria-live="polite" style="display:none;position:fixed;inset:0;z-index:9999;background:#07131c;color:white;align-items:center;justify-content:center;flex-direction:column;text-align:center;padding:2rem;font-family:system-ui">
+      <div style="font-size:clamp(4rem,12vw,9rem);color:#4ade80">✓</div>
+      <div id="rfidFeedbackTitle" style="font-size:clamp(2rem,6vw,5rem);font-weight:800"></div>
+      <div id="rfidFeedbackName" style="font-size:clamp(1.5rem,4vw,3rem);margin-top:1rem"></div>
+      <div id="rfidFeedbackTime" style="font-size:clamp(2rem,5vw,4rem);margin-top:1rem"></div>
+      <div style="font-size:1.2rem;margin-top:1rem">Buchung erfolgreich gespeichert</div>
+    </div>
 
     <div id="autoInfo" class="auto-info">
         {% if pending_rfid_employee %}
@@ -58,6 +65,7 @@ const autoReasonId = document.getElementById("autoReasonId");
 const autoInfo = document.getElementById("autoInfo");
 const reasonArea = document.getElementById("reasonArea");
 const reasonSelect = document.getElementById("reasonSelect");
+const terminalCode = new URLSearchParams(window.location.search).get("terminal_code") || "";
 
 let autoTimer = null;
 let countdownTimer = null;
@@ -66,6 +74,7 @@ let remaining = AUTO_DELAY_SECONDS;
 let learnActive = {{ 'true' if pending_rfid_employee else 'false' }};
 let learnEmployeeName = "{% if pending_rfid_employee %}{{ pending_rfid_employee.first_name }} {{ pending_rfid_employee.last_name }}{% endif %}";
 let manualSubmit = false;
+let enrollmentRedirecting = false;
 
 function clearAutoTimers() {
     if (autoTimer) clearTimeout(autoTimer);
@@ -82,6 +91,29 @@ function setLearnStatus(active, name) {
     } else if (!input.value.trim()) {
         autoInfo.textContent = "RFID scannen. Danach " + AUTO_DELAY_SECONDS + " Sekunden Zeit für Auswahl.";
     }
+}
+
+async function pollPluginEnrollment() {
+    if (enrollmentRedirecting || document.hidden) return;
+    try {
+        const q = new URLSearchParams();
+        if (terminalCode) q.set("terminal_code", terminalCode);
+        const res = await fetch("/terminal/enrollment-state?" + q.toString(), {cache: "no-store"});
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.status !== "active" || !data.plugin || !data.employee_id || !data.token) return;
+        enrollmentRedirecting = true;
+        clearAutoTimers();
+        const p = new URLSearchParams({
+            token: String(data.token),
+            terminal_code: String(data.terminal_code || terminalCode || ""),
+            seconds: String(data.seconds || 35)
+        });
+        window.location.replace(
+            "/terminal/auth-enrollment/" + encodeURIComponent(data.plugin) + "/" +
+            encodeURIComponent(data.employee_id) + "?" + p.toString()
+        );
+    } catch (e) {}
 }
 
 async function pollLearnStatus() {
@@ -167,9 +199,33 @@ manualForm.addEventListener('submit', function() {
     clearAutoTimers();
 });
 
+let lastDisplayEvent = null;
+let displayHideTimer = null;
+async function pollRfidFeedback() {
+    if (document.hidden || learnActive) return;
+    try {
+        const q = new URLSearchParams({terminal_code: terminalCode || "stempeluhr"});
+        const response = await fetch("/api/v2/terminals/rfid-display/latest?" + q.toString(), {cache: "no-store"});
+        if (!response.ok) return;
+        const event = await response.json();
+        if (event.status !== "booked" || !event.id || event.id === lastDisplayEvent) return;
+        lastDisplayEvent = event.id;
+        const labels = {kommen:"Kommen erfasst",gehen:"Gehen erfasst",pause_start:"Pause begonnen",pause_ende:"Pause beendet"};
+        document.getElementById("rfidFeedbackTitle").textContent = labels[String(event.entry_type || "").toLowerCase()] || "Buchung erfasst";
+        document.getElementById("rfidFeedbackName").textContent = event.employee_name || "";
+        document.getElementById("rfidFeedbackTime").textContent = new Date().toLocaleTimeString("de-DE", {hour:"2-digit",minute:"2-digit"});
+        const panel = document.getElementById("rfidFeedback");
+        panel.style.display = "flex";
+        clearTimeout(displayHideTimer);
+        displayHideTimer = setTimeout(() => { panel.style.display = "none"; }, Math.max(1, Math.min(60, Number(event.duration) || 5)) * 1000);
+    } catch (e) {}
+}
+setInterval(pollRfidFeedback, 1000);
 loadReasons();
 pollLearnStatus();
-let learnPollTimer = setInterval(() => { if (!document.hidden) pollLearnStatus(); }, 5000);
+pollPluginEnrollment();
+setInterval(() => { if (!document.hidden) pollLearnStatus(); }, 5000);
+setInterval(pollPluginEnrollment, 750);
 window.addEventListener("load", () => input.focus());
 document.addEventListener("click", () => input.focus());
 </script>

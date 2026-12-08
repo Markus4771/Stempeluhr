@@ -83,6 +83,8 @@ def system_settings_general(request: Request, db: Session = Depends(get_db)):
     ensure_module_visibility_settings(db)
     if service_get_setting(db, "booking_auto_delay_seconds", None) is None:
         service_set_setting(db, "booking_auto_delay_seconds", "3")
+    if service_get_setting(db, "booking_rfid_cooldown_seconds", None) is None:
+        service_set_setting(db, "booking_rfid_cooldown_seconds", "60")
     if service_get_setting(db, "booking_status_display_seconds", None) is None:
         service_set_setting(db, "booking_status_display_seconds", "5")
     if service_get_setting(db, "absence_calendar_name", None) is None:
@@ -113,6 +115,7 @@ def system_settings_general_save(
     auto_break_enabled: str = Form("0"),
     booking_auto_delay_seconds: int = Form(3),
     booking_status_display_seconds: int = Form(5),
+    booking_rfid_cooldown_seconds: int = Form(60),
     absence_calendar_name: str = Form("Abwesenheit"),
     holiday_ics_import_enabled: str = Form("0"),
     holiday_ics_expiry_warning_enabled: str = Form("0"),
@@ -171,6 +174,7 @@ def system_settings_general_save(
     upsert_setting("auto_break_enabled", "1" if str(auto_break_enabled).lower() in ["1", "true", "on", "ja"] else "0")
     upsert_setting("booking_auto_delay_seconds", str(booking_auto_delay_seconds))
     upsert_setting("booking_status_display_seconds", str(booking_status_display_seconds))
+    upsert_setting("booking_rfid_cooldown_seconds", str(max(8, min(int(booking_rfid_cooldown_seconds), 3600))))
     upsert_setting("absence_calendar_name", (absence_calendar_name or "Abwesenheit").strip() or "Abwesenheit")
     try:
         holiday_ics_warn_days = int(holiday_ics_warn_days or 45)
