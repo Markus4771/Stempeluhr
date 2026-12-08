@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import time
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, Request
@@ -18,6 +19,9 @@ from app.services.terminal_protocol import (
 )
 
 router = APIRouter(prefix="/api/v2/terminals", tags=["terminal-protocol"])
+
+_DISPLAY_EVENTS = {}
+
 
 
 def _terminal_code(data: dict) -> str:
@@ -153,7 +157,7 @@ def terminal_capabilities(terminal_id: int, db: Session = Depends(get_db)):
 async def terminal_rfid_booking(request: Request, db: Session = Depends(get_db)):
     """Authenticated terminal RFID booking. Disabled until explicitly enabled on server."""
     from fastapi import HTTPException
-    from app.models import Employee
+    from app.services.settings_service import get_setting
     from app.services.rfid_media import resolve_employee_by_rfid
     from app.services.booking_state import determine_auto_entry_type, latest_entry
     from app.routes.common import create_time_entry, is_fixed_admin_employee
@@ -184,11 +188,32 @@ async def terminal_rfid_booking(request: Request, db: Session = Depends(get_db))
         db.rollback()
         return {"status": "preview", "booked": False, "employee_number": employee.employee_number, "employee_name": f"{employee.first_name} {employee.last_name}", "next_entry_type": entry_type}
     previous_entry = latest_entry(db, employee.id)
-    if previous_entry and (datetime.now() - previous_entry.timestamp).total_seconds() < 60:
+    try:
+        cooldown_seconds = max(8, min(3600, int(get_setting(db, "booking_rfid_cooldown_seconds", "60"))))
+    except (ValueError, TypeError):
+        cooldown_seconds = 60
+    if previous_entry and (datetime.now() - previous_entry.timestamp).total_seconds() < cooldown_seconds:
         db.rollback()
-        return {"status": "cooldown", "booked": False, "message": "RFID-Schutzfrist von 60 Sekunden aktiv"}
+        return {"status": "cooldown", "booked": False, "message": f"RFID-Schutzfrist von {cooldown_seconds} Sekunden aktiv"}
     entry, previous = create_time_entry(db, employee, entry_type, method="rfid", terminal=code)
     if entry is None:
         db.rollback()
         return {"status": "rejected", "booked": False, "message": "Doppelbuchung oder unzulässiger Zustandswechsel"}
-    return {"status": "booked", "booked": True, "employee_number": employee.employee_number, "employee_name": f"{employee.first_name} {employee.last_name}", "entry_type": entry.entry_type, "entry_id": entry.id}
+    result = {"status": "booked", "booked": True, "employee_number": employee.employee_number, "employee_name": f"{employee.first_name} {employee.last_name}", "entry_type": entry.entry_type, "entry_id": entry.id}
+    try:
+        duration = max(1, min(60, int(get_setting(db, "booking_status_display_seconds", "5"))))
+    except (ValueError, TypeError):
+        duration = 5
+    _DISPLAY_EVENTS[code] = {"id": secrets.token_hex(8), "created": time.monotonic(), "duration": duration, **result}
+    return result
+
+
+@router.get("/rfid-display/latest")
+def latest_rfid_display(request: Request, terminal_code: str = ""):
+    """Kiosk feedback is available only from localhost."""
+    if not request.client or request.client.host not in ("127.0.0.1", "::1"):
+        return JSONResponse({"status": "forbidden"}, status_code=403)
+    event = _DISPLAY_EVENTS.get(terminal_code.strip()[:100])
+    if not event or time.monotonic() - event["created"] > event["duration"]:
+        return {"status": "idle"}
+    return {k: v for k, v in event.items() if k != "created"}
